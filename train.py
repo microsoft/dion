@@ -1,5 +1,7 @@
 import argparse
 import os
+import pickle
+import re
 import shutil
 import time
 import tempfile
@@ -11,6 +13,8 @@ import yaml
 
 from dataclasses import dataclass
 from pathlib import Path
+from torch.distributed.checkpoint import filesystem, metadata
+from torch.distributed.checkpoint.default_planner import set_element
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule
@@ -586,6 +590,64 @@ def init_optimizer(
     return opt
 
 
+class _MetadataUnpickler(pickle.Unpickler):
+    # DCP stores its index separately from the weights-only tensor shards.
+    _types = {
+        (cls.__module__, cls.__name__): cls
+        for cls in (
+            metadata.Metadata,
+            metadata.MetadataIndex,
+            metadata.StorageMeta,
+            metadata.TensorStorageMetadata,
+            metadata.BytesStorageMetadata,
+            metadata.ChunkStorageMetadata,
+            metadata.TensorProperties,
+            metadata._MEM_FORMAT_ENCODING,
+            filesystem._StorageInfo,
+            torch.Size,
+            torch.serialization._get_layout,
+            type(Path()),
+        )
+    }
+
+    def find_class(self, module, name):
+        if module == "torch" and isinstance(vars(torch).get(name), torch.dtype):
+            return vars(torch)[name]
+        if (module, name) not in self._types:
+            raise pickle.UnpicklingError("Unsupported checkpoint metadata type")
+        return self._types[module, name]
+
+
+class _CheckpointReader(dcp.FileSystemReader):
+    def read_metadata(self, **kwargs):
+        index = Path(self.path) / ".metadata"
+        if index.is_symlink():
+            raise ValueError("Expected a local checkpoint index")
+        with index.open("rb") as stream:
+            result = _MetadataUnpickler(stream).load()
+        if not isinstance(result, metadata.Metadata) or not isinstance(
+            result.storage_data, dict
+        ):
+            raise ValueError("Invalid checkpoint metadata")
+        for shard in {item.relative_path for item in result.storage_data.values()}:
+            if not re.fullmatch(r"__\d+_\d+\.distcp", shard) or (
+                index.parent / shard
+            ).is_symlink():
+                raise ValueError("Expected a local checkpoint shard")
+        if result.storage_meta is None:
+            result.storage_meta = metadata.StorageMeta()
+        result.storage_meta.load_id = self.load_id
+        return result
+
+
+class _CheckpointPlanner(dcp.DefaultLoadPlanner):
+    def load_bytes(self, read_item, value):
+        # Non-tensor state (step, data cursors, optimizer options) is serialized too.
+        key = read_item.dest_index.fqn
+        state = torch.load(value, map_location="cpu", weights_only=True)
+        set_element(self.original_state_dict, self.mappings[key], state)
+
+
 class CheckpointManager:
     def __init__(
         self,
@@ -604,6 +666,15 @@ class CheckpointManager:
         self.wandb_id = wandb_id
         self.step = None
         self.DEFAULT_NAME = "checkpoint"
+
+    def _checkpoint_path(self, name):
+        if not self.checkpoint_dir:
+            raise ValueError("Checkpoint directory must be specified")
+        name = name or self.DEFAULT_NAME
+        path = os.path.join(self.checkpoint_dir, name)
+        if name in (".", "..") or os.path.basename(name) != name or os.path.islink(path):
+            raise ValueError("Checkpoint name must be a directory within checkpoint_dir")
+        return path
 
     def _get_state_dict(self) -> dict:
         # Use get_state_dict() instead of directly calling model.state_dict() etc.
@@ -625,10 +696,8 @@ class CheckpointManager:
         The distributed checkpoint is a directory with sharded files.
         It must reside on a shared filesystem accessible by all processes.
         """
-        assert self.checkpoint_dir, "Checkpoint directory must be specified"
+        checkpoint_path = self._checkpoint_path(name)
         self.step = step
-        name = name or self.DEFAULT_NAME
-        checkpoint_path = os.path.join(self.checkpoint_dir, name)
         print0(f"Saving checkpoint to {checkpoint_path}")
 
         # Save to a temporary subdirectory first
@@ -661,9 +730,7 @@ class CheckpointManager:
         """
         Load the checkpoint from the path "self.checkpoint_dir/name/".
         """
-        assert self.checkpoint_dir, "Checkpoint directory must be specified"
-        name = name or self.DEFAULT_NAME
-        checkpoint_path = os.path.join(self.checkpoint_dir, name)
+        checkpoint_path = self._checkpoint_path(name)
 
         if not os.path.isdir(checkpoint_path):
             if allow_missing:
@@ -673,7 +740,11 @@ class CheckpointManager:
 
         print0(f"Loading checkpoint from {checkpoint_path}")
         state_dict = self._get_state_dict()
-        dcp.load(state_dict, checkpoint_id=checkpoint_path)
+        dcp.load(
+            state_dict,
+            storage_reader=_CheckpointReader(checkpoint_path),
+            planner=_CheckpointPlanner(),
+        )
 
         # Load model and optimizer state dicts
         set_state_dict(
